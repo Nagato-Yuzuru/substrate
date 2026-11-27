@@ -19,6 +19,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"path"
+	"runtime"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -46,7 +49,10 @@ func (p *Persistence) AcquireLease(ctx context.Context, key string) (*store.Leas
 	slog.InfoContext(ctx, "PostgreSQL lease acquisition finished",
 		slog.String("key", key),
 		slog.Bool("acquired", acquired && err == nil),
-		slog.Duration("acquire", dAcquire))
+		slog.Duration("acquire", dAcquire),
+		slog.String("diag_op", diagLeaseCaller()),
+		slog.String("diag_token", token),
+		slog.Any("diag_err", err))
 	if err != nil {
 		return nil, err
 	}
@@ -80,6 +86,7 @@ func (p *Persistence) AcquireLease(ctx context.Context, key string) (*store.Leas
 		}
 		slog.InfoContext(releaseCtx, "PostgreSQL lease released",
 			slog.String("key", key),
+			slog.String("diag_token", token),
 			slog.Duration("renewal_stop", dRenewalStop),
 			slog.Duration("release", time.Since(t)))
 	}
@@ -217,4 +224,27 @@ func (p *Persistence) releaseLease(ctx context.Context, key, token string) error
 		return fmt.Errorf("releasing lease for %q: %w", key, err)
 	}
 	return nil
+}
+
+// diagLeaseCaller returns the first caller outside the store and the lease
+// helpers.
+func diagLeaseCaller() string {
+	pcs := make([]uintptr, 16)
+	n := runtime.Callers(3, pcs)
+	frames := runtime.CallersFrames(pcs[:n])
+	for {
+		f, more := frames.Next()
+		fn := f.Function[strings.LastIndex(f.Function, "/")+1:]
+		skip := strings.Contains(f.Function, "/store/") ||
+			strings.HasSuffix(fn, ".acquireLease") ||
+			strings.HasSuffix(fn, ".acquireActorLease") ||
+			strings.HasSuffix(fn, ".acquireTagLease") ||
+			strings.HasSuffix(fn, ".AcquireLease")
+		if !skip {
+			return path.Base(f.File) + ":" + fn
+		}
+		if !more {
+			return "unknown"
+		}
+	}
 }
